@@ -1,0 +1,41 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Extra permissions of the Terraform Plan role: IAM Access Analyzer policy checks
+  used by the terraform-plan workflow. Deployed as its own stack, then given to
+  bootstrap.yaml through PlanPolicyArns.
+
+Parameters:
+  ResourcePrefix:
+    Type: String
+    Description: >-
+      Name prefix of the resources, as in the naming convention
+      (for example my-app-dev).
+    AllowedPattern: '^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$'
+
+Resources:
+  PlanPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${ResourcePrefix}-github-plan-policy"
+      Description: IAM Access Analyzer policy checks for the Plan role.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # These APIs only analyse the policy given in the request. They read
+          # nothing in the account and cannot be restricted to a resource.
+          - Sid: AccessAnalyzerPolicyChecks
+            Effect: Allow
+            Action:
+              - access-analyzer:ValidatePolicy
+              - access-analyzer:CheckAccessNotGranted
+              - access-analyzer:CheckNoNewAccess
+              - access-analyzer:CheckNoPublicAccess
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref AWS::Region
+
+Outputs:
+  PlanPolicyArn:
+    Description: Value to give to PlanPolicyArns in bootstrap.yaml.
+    Value: !Ref PlanPolicy

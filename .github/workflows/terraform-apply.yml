@@ -1,8 +1,13 @@
-# Terraform apply on main, one job per affected environment.
-# Each job runs in the GitHub Environment named like the folder: configure
-# reviewers there (for example on prod) to require an approval before apply.
+# Terraform apply on main, one plan job and one apply job per affected environment.
+#   1. plan: runs first, without approval, with the read-only Plan role. The plan is
+#      shown in the summary of the run: it is what the reviewer reads.
+#   2. apply: runs in the GitHub Environment named like the folder. Configure
+#      reviewers there (for example on prod) to require an approval. It applies
+#      exactly the plan of step 1; if the infrastructure changed in the meantime,
+#      Terraform refuses the plan and nothing is applied.
 # Run it by hand (Actions > terraform-apply > Run workflow) to apply every environment.
 name: terraform-apply
+run-name: "${{ github.event_name == 'workflow_dispatch' && format('[APPLY] manual run by {0}', github.actor) || format('[APPLY] {0}', github.event.head_commit.message) }}"
 
 on:
   push:
@@ -30,12 +35,78 @@ jobs:
           # Empty for a manual run: every environment is applied.
           BASE: ${{ github.event_name == 'push' && github.event.before || '' }}
         run: |
-          echo "environments=$(.github/scripts/environments.sh "${BASE}" HEAD)" >> "${GITHUB_OUTPUT}"
+          echo "environments=$(bash .github/scripts/environments.sh "${BASE}" HEAD)" >> "${GITHUB_OUTPUT}"
           echo "terraform-version=$(tr -d '[:space:]' < .terraform-version)" >> "${GITHUB_OUTPUT}"
+
+  # Read-only: the Plan role is assumable from the main branch, without approval.
+  plan:
+    name: Plan ${{ matrix.environment }}
+    needs: detect
+    if: needs.detect.outputs.environments != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: ${{ fromJSON(needs.detect.outputs.environments) }}
+    concurrency:
+      group: terraform-plan-${{ matrix.environment }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: environments/${{ matrix.environment }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read ci.json
+        id: ci
+        run: |
+          echo "region=$(jq -er .aws_region ci.json)" >> "${GITHUB_OUTPUT}"
+          echo "role=$(jq -er .plan_role_arn ci.json)" >> "${GITHUB_OUTPUT}"
+
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ steps.ci.outputs.role }}
+          aws-region: ${{ steps.ci.outputs.region }}
+          role-session-name: terraform-apply-plan
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ needs.detect.outputs.terraform-version }}
+          terraform_wrapper: false
+
+      - name: Init
+        run: terraform init -input=false
+
+      - name: Plan
+        run: |
+          terraform plan -input=false -no-color -lock-timeout=5m -out=tfplan
+          {
+            echo '### Terraform plan'
+            echo
+            echo "Environment: \`${{ matrix.environment }}\`, commit \`${GITHUB_SHA}\`. The apply job applies exactly this plan once approved."
+            echo '```'
+            terraform show -no-color tfplan | head -c 60000
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      # The plan file can hold sensitive values: short retention. Read access to
+      # the repository is needed to download it.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tfplan-${{ matrix.environment }}
+          path: environments/${{ matrix.environment }}/tfplan
+          retention-days: 1
+          if-no-files-found: error
 
   apply:
     name: Apply ${{ matrix.environment }}
-    needs: detect
+    needs: [detect, plan]
     if: needs.detect.outputs.environments != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -80,16 +151,12 @@ jobs:
       - name: Init
         run: terraform init -input=false
 
-      # A fresh plan: the pull request plan is stale after the merge.
-      - name: Plan
-        run: |
-          terraform plan -input=false -no-color -lock-timeout=5m -out=tfplan
-          {
-            echo '### Terraform plan'
-            echo '```'
-            terraform show -no-color tfplan | head -c 60000
-            echo '```'
-          } >> "${GITHUB_STEP_SUMMARY}"
+      # The plan the reviewer approved, from the same commit and the same run.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tfplan-${{ matrix.environment }}
+          path: environments/${{ matrix.environment }}
 
+      # Terraform refuses a saved plan when the state changed since it was made.
       - name: Apply
         run: terraform apply -input=false -no-color -lock-timeout=5m tfplan

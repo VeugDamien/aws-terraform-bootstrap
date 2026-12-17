@@ -17,7 +17,7 @@ Metadata:
       - Label: { default: OIDC provider }
         Parameters: [CreateOidcProvider, ExistingOidcProviderArn]
       - Label: { default: Permissions }
-        Parameters: [ApplyPolicyArns]
+        Parameters: [ApplyPolicyArns, PlanPolicyArns]
 
 Parameters:
   Project:
@@ -86,6 +86,13 @@ Parameters:
       needs (for example a custom policy). Empty by default: the role can only manage
       the state until you add one.
 
+  PlanPolicyArns:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >-
+      Managed policy ARNs added to the Plan role, on top of ReadOnlyAccess (for
+      example the IAM Access Analyzer policy checks of the plan workflow).
+
 Rules:
   RepositoryIdWithOwnerId:
     RuleCondition: !Not [!Equals [!Ref GitHubOwnerId, ""]]
@@ -107,6 +114,7 @@ Conditions:
   CreateProvider: !Equals [!Ref CreateOidcProvider, "true"]
   UseImmutableSubject: !Not [!Equals [!Ref GitHubOwnerId, ""]]
   HasApplyPolicies: !Not [!Equals [!Join ["", !Ref ApplyPolicyArns], ""]]
+  HasPlanPolicies: !Not [!Equals [!Join ["", !Ref PlanPolicyArns], ""]]
 
 Resources:
   # ---------------------------------------------------------------------------
@@ -189,12 +197,28 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                token.actions.githubusercontent.com:sub: !If
-                  - UseImmutableSubject
-                  - !Sub "repo:${GitHubOrganization}@${GitHubOwnerId}/${GitHubRepository}@${GitHubRepositoryId}:pull_request"
-                  - !Sub "repo:${GitHubOrganization}/${GitHubRepository}:pull_request"
-      ManagedPolicyArns:
-        - !Sub "arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess"
+                # Pull requests, and the main branch: the apply workflow plans
+                # on main before the approval, so that the reviewer sees the plan.
+                token.actions.githubusercontent.com:sub:
+                  - !If
+                    - UseImmutableSubject
+                    - !Sub "repo:${GitHubOrganization}@${GitHubOwnerId}/${GitHubRepository}@${GitHubRepositoryId}:pull_request"
+                    - !Sub "repo:${GitHubOrganization}/${GitHubRepository}:pull_request"
+                  - !If
+                    - UseImmutableSubject
+                    - !Sub "repo:${GitHubOrganization}@${GitHubOwnerId}/${GitHubRepository}@${GitHubRepositoryId}:ref:refs/heads/main"
+                    - !Sub "repo:${GitHubOrganization}/${GitHubRepository}:ref:refs/heads/main"
+      # ReadOnlyAccess, plus the policies of PlanPolicyArns. CloudFormation cannot
+      # append a list to a list: the ARNs are joined, then split again.
+      ManagedPolicyArns: !If
+        - HasPlanPolicies
+        - !Split
+          - ","
+          - !Join
+            - ","
+            - - !Sub "arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess"
+              - !Join [",", !Ref PlanPolicyArns]
+        - - !Sub "arn:${AWS::Partition}:iam::aws:policy/ReadOnlyAccess"
       Policies:
         - PolicyName: terraform-state-read
           PolicyDocument:
