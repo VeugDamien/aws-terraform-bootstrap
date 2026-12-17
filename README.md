@@ -21,6 +21,7 @@ environments/
 .terraform-version         # Terraform version used by the workflows
 .tflint.hcl                # tflint rules
 .trivyignore.yaml          # accepted security findings, with their reason
+.githooks/                 # optional pre-commit hook (fmt, validate)
 .github/rulesets/          # optional protection of main, to import (see below)
 ```
 
@@ -82,7 +83,7 @@ The stack creates:
 
 - an S3 state bucket: versioned, encrypted, private, TLS only, kept if the stack is deleted;
 - the GitHub OIDC provider (optional, only one per account);
-- a **Plan role**, assumable by pull requests of your repository only: `ReadOnlyAccess`, read on the state, write on the lock file;
+- a **Plan role**, assumable by pull requests and by the `main` branch of your repository (the apply workflow plans on `main` before the approval): `ReadOnlyAccess`, plus the policies you give in `PlanPolicyArns`, read on the state, write on the lock file;
 - an **Apply role**, assumable only by jobs running in the GitHub Environment named like the folder: full access to the state, plus the policies you give in `ApplyPolicyArns`.
 
 ### 2. Fill the environment folder
@@ -134,9 +135,13 @@ Keys and values are free, within AWS limits: keys up to 128 characters, values u
 
 | Workflow | Trigger | What it does |
 |----------|---------|--------------|
-| `terraform-checks` | Pull request and push to `main` | `terraform fmt`, `terraform validate`, tflint and a trivy security scan. No AWS access |
-| `terraform-plan` | Pull request to `main` | One plan per affected environment, all posted in a single PR comment |
-| `terraform-apply` | Push to `main`, or manual run | One apply per affected environment, each in its GitHub Environment (approval if configured) |
+| `terraform-checks` | Pull request to `main` | `terraform fmt`, `terraform validate`, tflint and a trivy security scan. No AWS access. Not run on push to `main`: `main` is only reached through a pull request that passed these checks |
+| `terraform-plan` | Pull request to `main` | One plan per affected environment, all posted in a single PR comment. The plan is also checked by IAM Access Analyzer (policy validation and forbidden actions) |
+| `terraform-apply` | Push to `main`, or manual run | Per affected environment, a `plan` job (read-only Plan role, no approval) then an `apply` job in its GitHub Environment (approval if configured). The apply job applies exactly the reviewed plan: if the infrastructure changed in between, Terraform refuses it |
+
+Runs have readable names: `[CHECKS]`, `[PLAN]` and `[APPLY]` followed by the pull request or the commit message.
+
+The plan file is passed between the two jobs as an artifact kept one day. It can hold sensitive values: whoever can read the repository can download it during that time.
 
 Which environments run:
 
@@ -186,6 +191,47 @@ aws cloudformation deploy ... --parameter-overrides ... \
 ```
 
 Prefer your own least-privilege policy in production. The Plan role keeps `ReadOnlyAccess`, so it can plan any change without making it.
+
+## Give the Plan role the IAM Access Analyzer checks
+
+The `terraform-plan` workflow validates the IAM policies of each plan with IAM Access Analyzer. The Plan role needs the check APIs, which `bootstrap/plan-policy.yaml` grants. Deploy it as its own stack, then give it to the bootstrap stack:
+
+```bash
+aws cloudformation deploy --stack-name my-app-dev-plan-policy \
+  --template-file bootstrap/plan-policy.yaml \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides ResourcePrefix=my-app-dev
+
+aws cloudformation deploy ... --parameter-overrides ... \
+  PlanPolicyArns=arn:aws:iam::[ACCOUNT_ID]:policy/my-app-dev-github-plan-policy
+```
+
+Redeploy the bootstrap stack also to apply the new trust policy of the Plan role (pull requests and `main`). Until then, the plan job of `terraform-apply` cannot assume the role.
+
+## Deploy the stacks with a script
+
+`bootstrap/deploy.sh` deploys `plan-policy.yaml` then `bootstrap.yaml` from environment variables, with a dry-run mode that only shows the change set. Run it with your own AWS credentials, never from the pipeline:
+
+```bash
+PROJECT=my-app ENVIRONMENT=dev AWS_REGION=eu-west-1 \
+GITHUB_ORGANIZATION=my-org GITHUB_REPOSITORY=my-repo \
+TAGS="my-company:project=my-app my-company:env=dev" \
+bash bootstrap/deploy.sh --dry-run all
+```
+
+Run `bash bootstrap/deploy.sh --help` for the full list of variables.
+
+## Code owners
+
+`.github/CODEOWNERS` is a commented example: replace the fictional owners and uncomment the lines to require a review of the files that decide what the pipeline can do. It only takes effect once `require_code_owner_review` is `true` in the `protect-main` ruleset.
+
+## Local git hook
+
+`.githooks/pre-commit` runs `terraform fmt` and `terraform validate` on commit. Enable it once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
 
 ## Good to know
 
