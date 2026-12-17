@@ -43,6 +43,8 @@ jobs:
         run: |
           status=0
           for dir in environments/*/ modules/*/; do
+            # An unmatched glob stays literal (no modules/ folder, for example).
+            [ -d "${dir}" ] || continue
             echo "::group::${dir}"
             if ! (cd "${dir}" && terraform init -backend=false -input=false >/dev/null && terraform validate -no-color); then
               echo "::error::terraform validate failed in ${dir}"
