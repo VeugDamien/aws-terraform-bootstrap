@@ -1,0 +1,161 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Permissions of the Terraform Apply role. Deployed as its own stack (after
+  boundary.yaml), then given to bootstrap.yaml through ApplyPolicyArns. The
+  account is meant to be dedicated to the project: services are allowed as a whole in the
+  stack region, no action list to maintain. IAM is the only restricted area.
+
+Parameters:
+  Project:
+    Type: String
+    Description: Same value as the Project parameter of bootstrap.yaml (name of the CI roles).
+    AllowedPattern: '^[a-z0-9]([a-z0-9-]{0,18}[a-z0-9])?$'
+
+  Environment:
+    Type: String
+    Description: Same value as the Environment parameter of bootstrap.yaml.
+    AllowedPattern: '^[a-z0-9]{2,10}$'
+
+  ResourcePrefix:
+    Type: String
+    Description: >-
+      Name prefix of the resources created by Terraform (for example my-app-dev).
+      Same value as in boundary.yaml and as the prefix of the Terraform names.
+    AllowedPattern: '^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$'
+
+Resources:
+  ApplyPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${ResourcePrefix}-github-apply-policy"
+      Description: Permissions given to the Apply role for the resources managed by Terraform.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # Whole services, stack region only. The list is an example: replace it
+          # with the services your Terraform code manages, then redeploy this stack only.
+          - Sid: ManagedServices
+            Effect: Allow
+            Action:
+              - lambda:*
+              - logs:*
+              - s3:*
+              - dynamodb:*
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref AWS::Region
+          # S3 buckets named after the prefix. The Apply role already has access to the
+          # state bucket through bootstrap.yaml.
+          - Sid: ProjectBuckets
+            Effect: Allow
+            Action: "s3:*"
+            Resource:
+              - !Sub "arn:${AWS::Partition}:s3:::${ResourcePrefix}-*"
+              - !Sub "arn:${AWS::Partition}:s3:::${ResourcePrefix}-*/*"
+          # ---------------------------------------------------------------
+          # IAM: roles and policies of the Terraform resources (for example
+          # the Lambda role), under a permissions boundary owned by
+          # boundary.yaml. Only names starting with <ResourcePrefix>-.
+          # ---------------------------------------------------------------
+          # A role can only be created, or get a policy, with the boundary: its
+          # rights can never exceed the boundary, whatever policy is attached.
+          - Sid: IamRolesWithBoundary
+            Effect: Allow
+            Action:
+              - iam:CreateRole
+              - iam:PutRolePolicy
+              - iam:DeleteRolePolicy
+              - iam:AttachRolePolicy
+              - iam:DetachRolePolicy
+            Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ResourcePrefix}-*"
+            Condition:
+              StringEquals:
+                iam:PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${ResourcePrefix}-workload-boundary-policy"
+          - Sid: IamRolesOther
+            Effect: Allow
+            Action:
+              - iam:DeleteRole
+              - iam:UpdateRole
+              - iam:UpdateRoleDescription
+              - iam:UpdateAssumeRolePolicy
+              - iam:TagRole
+              - iam:UntagRole
+              - iam:GetRole
+              - iam:GetRolePolicy
+              - iam:ListRolePolicies
+              - iam:ListAttachedRolePolicies
+              - iam:ListInstanceProfilesForRole
+              - iam:ListRoleTags
+            Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ResourcePrefix}-*"
+          - Sid: IamCustomerPolicies
+            Effect: Allow
+            Action:
+              - iam:CreatePolicy
+              - iam:CreatePolicyVersion
+              - iam:DeletePolicy
+              - iam:DeletePolicyVersion
+              - iam:SetDefaultPolicyVersion
+              - iam:TagPolicy
+              - iam:UntagPolicy
+              - iam:GetPolicy
+              - iam:GetPolicyVersion
+              - iam:ListPolicyVersions
+              - iam:ListPolicyTags
+            Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${ResourcePrefix}-*"
+          - Sid: PassRoleToLambda
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ResourcePrefix}-*"
+            Condition:
+              StringEquals:
+                iam:PassedToService: lambda.amazonaws.com
+
+          # The names above also match the CI policies and the boundary (the CI
+          # roles carry another prefix, listed here as a second line of defense).
+          # An explicit Deny always wins: the Apply role cannot edit the CI roles
+          # and policies or the boundary.
+          - Sid: ProtectCiRolesAndBoundary
+            Effect: Deny
+            Action:
+              - iam:AttachRolePolicy
+              - iam:DetachRolePolicy
+              - iam:PutRolePolicy
+              - iam:DeleteRolePolicy
+              - iam:DeleteRole
+              - iam:UpdateRole
+              - iam:UpdateRoleDescription
+              - iam:UpdateAssumeRolePolicy
+              - iam:TagRole
+              - iam:UntagRole
+              - iam:CreatePolicyVersion
+              - iam:DeletePolicyVersion
+              - iam:SetDefaultPolicyVersion
+              - iam:DeletePolicy
+            Resource:
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${Project}-${Environment}-github-*"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ResourcePrefix}-github-*"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${ResourcePrefix}-github-*"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${ResourcePrefix}-workload-boundary-policy"
+          # The boundary of a role cannot be removed or replaced.
+          - Sid: KeepBoundaryOnRoles
+            Effect: Deny
+            Action:
+              - iam:PutRolePermissionsBoundary
+              - iam:DeleteRolePermissionsBoundary
+            Resource: "*"
+          # No long-lived credentials, ever.
+          - Sid: NoStaticCredentials
+            Effect: Deny
+            Action:
+              - iam:CreateUser
+              - iam:CreateAccessKey
+              - iam:CreateLoginProfile
+              - iam:UpdateLoginProfile
+              - iam:CreateServiceSpecificCredential
+            Resource: "*"
+
+Outputs:
+  ApplyPolicyArn:
+    Description: Value to give to ApplyPolicyArns in bootstrap.yaml.
+    Value: !Ref ApplyPolicy

@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Deploys the bootstrap stacks. Run by an administrator with AWS credentials
-# (AWS_PROFILE), never by the pipeline: the pipeline must not be able to change
-# its own permissions.
+# Deploys one, several or all of the bootstrap stacks. Run by an administrator
+# with AWS credentials (AWS_PROFILE), never by the pipeline: the pipeline must
+# not be able to change its own permissions.
 #
 #   bash bootstrap/deploy.sh [--dry-run] [--yes] <target>...
 #
 # Targets, in the order used by "all":
-#   plan-policy  plan-policy.yaml  IAM Access Analyzer permissions of the Plan role
-#   bootstrap    bootstrap.yaml    state bucket, OIDC provider, Plan and Apply roles
-#   all          the two targets above, in this order
+#   boundary      boundary.yaml      permissions boundary of the roles created by Terraform
+#   apply-policy  apply-policy.yaml  permissions of the Apply role
+#   plan-policy   plan-policy.yaml   IAM Access Analyzer permissions of the Plan role
+#   bootstrap     bootstrap.yaml     state bucket, OIDC provider, Plan and Apply roles,
+#                                    given the policies of the stacks above
+#   all           the four targets above, in this order
 #
 # --dry-run  create the change set and show it, without executing it
 # --yes      do not ask for confirmation
@@ -19,8 +22,8 @@
 #   GITHUB_ORGANIZATION, GITHUB_REPOSITORY                             (required for bootstrap)
 #   GITHUB_OWNER_ID, GITHUB_REPOSITORY_ID   immutable OIDC subjects    (optional)
 #   OIDC_PROVIDER_ARN        reuse an existing GitHub OIDC provider    (optional)
-#   APPLY_POLICY_ARNS        comma separated managed policy ARNs of the Apply role (optional)
-#   RESOURCE_PREFIX          prefix of the plan-policy stack and policy (default: PROJECT-ENVIRONMENT)
+#   APPLY_POLICY_ARNS        extra managed policy ARNs of the Apply role, comma separated (optional)
+#   RESOURCE_PREFIX          prefix of the policies and of the Terraform names (default: PROJECT-ENVIRONMENT)
 #   BOOTSTRAP_STACK          name of the bootstrap stack               (default: PROJECT-ENVIRONMENT-terraform-bootstrap)
 #   TAGS                     stack tags, space separated Key=Value     (optional)
 #
@@ -35,7 +38,7 @@ script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[
 cd "$(dirname "${script}")"
 
 usage() {
-  sed -n '2,32p' "${script}" | sed 's/^# \{0,1\}//'
+  sed -n '2,35p' "${script}" | sed 's/^# \{0,1\}//'
   exit "${1:-1}"
 }
 
@@ -47,8 +50,8 @@ for arg in "$@"; do
     --dry-run) dry_run=true ;;
     --yes) assume_yes=true ;;
     -h | --help) usage 0 ;;
-    plan-policy | bootstrap) targets+=("${arg}") ;;
-    all) targets+=(plan-policy bootstrap) ;;
+    boundary | apply-policy | plan-policy | bootstrap) targets+=("${arg}") ;;
+    all) targets+=(boundary apply-policy plan-policy bootstrap) ;;
     *) echo "Unknown argument: ${arg}" >&2; usage 1 >&2 ;;
   esac
 done
@@ -62,6 +65,8 @@ fi
 : "${AWS_REGION:?AWS_REGION is required}"
 RESOURCE_PREFIX="${RESOURCE_PREFIX:-${PROJECT}-${ENVIRONMENT}}"
 BOOTSTRAP_STACK="${BOOTSTRAP_STACK:-${PROJECT}-${ENVIRONMENT}-terraform-bootstrap}"
+BOUNDARY_STACK="${RESOURCE_PREFIX}-boundary"
+APPLY_STACK="${RESOURCE_PREFIX}-apply-policy"
 PLAN_STACK="${RESOURCE_PREFIX}-plan-policy"
 
 tags=()
@@ -87,6 +92,10 @@ if [ "${assume_yes}" != true ] && [ "${dry_run}" != true ]; then
   [ "${answer}" = "y" ] || { echo "Cancelled."; exit 1; }
 fi
 
+stack_exists() {
+  aws cloudformation describe-stacks --region "${AWS_REGION}" --stack-name "$1" >/dev/null 2>&1
+}
+
 # Prints the output $2 of the stack $1, or stops if it does not exist.
 stack_output() {
   local value
@@ -97,6 +106,16 @@ stack_output() {
     exit 1
   fi
   echo "${value}"
+}
+
+# boundary.yaml and apply-policy.yaml take the same parameters.
+deploy_iam_stack() {
+  local stack="$1" template="$2"
+  echo "==> ${stack} (${template})"
+  aws cloudformation deploy "${deploy_args[@]}" \
+    --stack-name "${stack}" --template-file "${template}" \
+    --parameter-overrides "Project=${PROJECT}" "Environment=${ENVIRONMENT}" "ResourcePrefix=${RESOURCE_PREFIX}" \
+    "${tag_args[@]}"
 }
 
 deploy_plan_policy() {
@@ -121,11 +140,16 @@ deploy_bootstrap() {
   if [ -n "${OIDC_PROVIDER_ARN:-}" ]; then
     params+=("CreateOidcProvider=false" "ExistingOidcProviderArn=${OIDC_PROVIDER_ARN}")
   fi
-  if [ -n "${APPLY_POLICY_ARNS:-}" ]; then
-    params+=("ApplyPolicyArns=${APPLY_POLICY_ARNS}")
+  # The policies come from their stacks, when they are deployed.
+  # APPLY_POLICY_ARNS adds policies of your own to the Apply role.
+  local apply_arns="${APPLY_POLICY_ARNS:-}"
+  if stack_exists "${APPLY_STACK}"; then
+    apply_arns="$(stack_output "${APPLY_STACK}" ApplyPolicyArn)${apply_arns:+,${apply_arns}}"
   fi
-  # The Plan policy comes from its stack, when it is deployed.
-  if aws cloudformation describe-stacks --region "${AWS_REGION}" --stack-name "${PLAN_STACK}" >/dev/null 2>&1; then
+  if [ -n "${apply_arns}" ]; then
+    params+=("ApplyPolicyArns=${apply_arns}")
+  fi
+  if stack_exists "${PLAN_STACK}"; then
     params+=("PlanPolicyArns=$(stack_output "${PLAN_STACK}" PlanPolicyArn)")
   fi
   echo "==> ${BOOTSTRAP_STACK} (bootstrap.yaml)"
@@ -137,6 +161,8 @@ deploy_bootstrap() {
 
 for target in "${targets[@]}"; do
   case "${target}" in
+    boundary) deploy_iam_stack "${BOUNDARY_STACK}" boundary.yaml ;;
+    apply-policy) deploy_iam_stack "${APPLY_STACK}" apply-policy.yaml ;;
     plan-policy) deploy_plan_policy ;;
     bootstrap) deploy_bootstrap ;;
   esac

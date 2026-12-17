@@ -192,6 +192,25 @@ aws cloudformation deploy ... --parameter-overrides ... \
 
 Prefer your own least-privilege policy in production. The Plan role keeps `ReadOnlyAccess`, so it can plan any change without making it.
 
+### Ready-made Apply policy and permissions boundary
+
+`bootstrap/apply-policy.yaml` and `bootstrap/boundary.yaml` give a least-privilege starting point for an account dedicated to the project. Both are deployed as their own stacks (boundary first), then `apply-policy` is given to the bootstrap stack through `ApplyPolicyArns`.
+
+- **Apply policy**: whole services in the stack region (the list is an example: edit `ManagedServices` for the services your code manages), plus IAM limited to roles and policies named `<ResourcePrefix>-*`. A role can only be created, or get a policy, with the boundary. An explicit Deny protects the CI roles and policies and the boundary, forbids removing a boundary and forbids static credentials (users, access keys).
+- **Boundary**: caps the roles created by Terraform. It allows everything except IAM changes, assuming the CI roles, organization and account actions, access to the state bucket and CloudTrail tampering. The real rights of each role are still written in Terraform, with least privilege.
+
+Every IAM role created by your Terraform code must set the boundary and use the prefix, otherwise the Apply role cannot create it:
+
+```hcl
+resource "aws_iam_role" "example" {
+  name                 = "my-app-dev-example-role"
+  permissions_boundary = "arn:aws:iam::[ACCOUNT_ID]:policy/my-app-dev-workload-boundary-policy"
+  # ...
+}
+```
+
+`ResourcePrefix` is the same value in both templates, in the plan policy and in the names used by Terraform. Deploy them with `bootstrap/deploy.sh`, below.
+
 ## Give the Plan role the IAM Access Analyzer checks
 
 The `terraform-plan` workflow validates the IAM policies of each plan with IAM Access Analyzer. The Plan role needs the check APIs, which `bootstrap/plan-policy.yaml` grants. Deploy it as its own stack, then give it to the bootstrap stack:
@@ -210,7 +229,7 @@ Redeploy the bootstrap stack also to apply the new trust policy of the Plan role
 
 ## Deploy the stacks with a script
 
-`bootstrap/deploy.sh` deploys `plan-policy.yaml` then `bootstrap.yaml` from environment variables, with a dry-run mode that only shows the change set. Run it with your own AWS credentials, never from the pipeline:
+`bootstrap/deploy.sh` deploys `boundary.yaml`, `apply-policy.yaml`, `plan-policy.yaml` then `bootstrap.yaml` (the last one receives the policies of the others) from environment variables, with a dry-run mode that only shows the change set. Run it with your own AWS credentials, never from the pipeline:
 
 ```bash
 PROJECT=my-app ENVIRONMENT=dev AWS_REGION=eu-west-1 \
