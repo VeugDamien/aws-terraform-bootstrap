@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Pre-commit : terraform fmt (auto-correction) puis terraform validate.
+# Activation (une fois par clone) : git config core.hooksPath .githooks
+set -euo pipefail
+
+if ! command -v terraform >/dev/null 2>&1; then
+  echo "pre-commit: terraform introuvable, controles ignores" >&2
+  exit 0
+fi
+
+# Rien a faire si aucun .tf n'est indexe.
+staged_tf=$(git diff --cached --name-only --diff-filter=ACMR -- '*.tf' '*.tfvars')
+if [ -z "${staged_tf}" ]; then
+  exit 0
+fi
+
+echo "pre-commit: terraform fmt"
+terraform fmt -recursive >/dev/null
+# Re-indexe uniquement les fichiers deja indexes (le formatage est inclus dans le commit).
+echo "${staged_tf}" | while IFS= read -r f; do git add -- "$f"; done
+
+echo "pre-commit: terraform validate"
+status=0
+for dir in environments/*/ modules/*/; do
+  [ -d "${dir}" ] || continue
+  # TF_DATA_DIR isole le hook du .terraform de travail (backend S3 deja initialise).
+  if ! (cd "${dir}" && export TF_DATA_DIR=.terraform/validate \
+        && terraform init -backend=false -input=false >/dev/null \
+        && terraform validate -no-color); then
+    echo "pre-commit: validate a echoue dans ${dir}" >&2
+    status=1
+  fi
+done
+
+exit "${status}"

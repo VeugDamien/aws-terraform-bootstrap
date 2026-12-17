@@ -1,16 +1,16 @@
-# Static checks on every pull request and push to main. No AWS access: safe
-# for pull requests from forks too.
+# Static checks on every pull request. No AWS access: safe for pull requests
+# from forks too. Not run on push to main: main is only reached through a pull
+# request that passed these checks (ruleset protect-main).
 #   - terraform fmt and validate on every environment
 #   - tflint (rules in .tflint.hcl)
 #   - trivy security scan of the Terraform code and the bootstrap stack
 #     (fails on HIGH and CRITICAL; accepted findings in .trivyignore.yaml)
 # Tools are pinned by version and verified with their SHA-256 checksum.
 name: terraform-checks
+run-name: "[CHECKS] PR #${{ github.event.pull_request.number }} ${{ github.event.pull_request.title }}"
 
 on:
   pull_request:
-    branches: [main]
-  push:
     branches: [main]
 
 permissions:

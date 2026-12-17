@@ -3,6 +3,7 @@
 # and it is picked up automatically. Plans are posted as one PR comment.
 # Third-party actions are pinned by full commit SHA (version in the comment).
 name: terraform-plan
+run-name: "[PLAN] PR #${{ github.event.pull_request.number }} ${{ github.event.pull_request.title }}"
 
 on:
   pull_request:
@@ -31,7 +32,7 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          echo "environments=$(.github/scripts/environments.sh "${BASE}" HEAD)" >> "${GITHUB_OUTPUT}"
+          echo "environments=$(bash .github/scripts/environments.sh "${BASE}" HEAD)" >> "${GITHUB_OUTPUT}"
           echo "terraform-version=$(tr -d '[:space:]' < .terraform-version)" >> "${GITHUB_OUTPUT}"
 
   plan:
@@ -90,6 +91,49 @@ jobs:
           name: plan-${{ matrix.environment }}
           path: ${{ runner.temp }}/${{ matrix.environment }}.txt
           retention-days: 7
+
+      # IAM policies of the plan, checked by IAM Access Analyzer with the AWS
+      # action. The plan JSON is written in the workspace (the action runs in a
+      # container that only sees it) and is never uploaded: it can hold secrets.
+      # The validator of the action (tf-policy-validator 0.0.9) rejects the
+      # resource identity fields that recent Terraform versions add to the plan
+      # JSON ("Invalid parameter: identity_schema_version"). They carry no IAM
+      # policy, so they are removed before the analysis. Remove this when the
+      # action supports them.
+      # The validator also turns each aws_lambda_permission into a statement on
+      # the resource arn::lambda:::function:<function_name>, which Access
+      # Analyzer always rejects (no partition, region or account). These
+      # resources are removed from the analysis too. Remove this when the
+      # validator builds a full ARN.
+      - name: Export plan as JSON
+        env:
+          ENVIRONMENT: ${{ matrix.environment }}
+        run: |
+          terraform show -json tfplan \
+            | jq -c 'walk(if type == "object" then del(.identity_schema_version, .identity, .before_identity, .after_identity) elif type == "array" then map(select((type == "object" and .type == "aws_lambda_permission") | not)) else . end)' \
+            > "${GITHUB_WORKSPACE}/tfplan-${ENVIRONMENT}.json"
+
+      - name: IAM policy validation
+        uses: aws-actions/terraform-aws-iam-policy-validator@1cd3c484b95b6c3d9e42ca1797d89ae74eb29ede # v1.0.3
+        with:
+          policy-check-type: VALIDATE_POLICY
+          template-path: tfplan-${{ matrix.environment }}.json
+          region: ${{ steps.ci.outputs.region }}
+
+      # Policies created by Terraform must never grant these actions: IAM
+      # writes and static credentials. sts:AssumeRole is not listed: the
+      # validator also reads role trust policies (assume_role_policy), which
+      # always contain it for the service principal (lambda.amazonaws.com).
+      # Role assumption is limited by the permissions boundary (Deny on the
+      # CI roles).
+      - name: IAM forbidden actions
+        uses: aws-actions/terraform-aws-iam-policy-validator@1cd3c484b95b6c3d9e42ca1797d89ae74eb29ede # v1.0.3
+        with:
+          policy-check-type: CHECK_ACCESS_NOT_GRANTED
+          template-path: tfplan-${{ matrix.environment }}.json
+          region: ${{ steps.ci.outputs.region }}
+          # One line, no space: the action splits the list on commas.
+          actions: iam:CreateUser,iam:CreateAccessKey,iam:CreateLoginProfile,iam:CreateRole,iam:CreatePolicy,iam:CreatePolicyVersion,iam:PutRolePolicy,iam:AttachRolePolicy,iam:UpdateAssumeRolePolicy,iam:PassRole,organizations:CreateAccount,organizations:LeaveOrganization
 
   # One comment for all environments. This job never has AWS credentials.
   comment:
