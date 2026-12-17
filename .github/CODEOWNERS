@@ -1,0 +1,16 @@
+# Example. Replace the fictional owners below, then uncomment the lines.
+#
+# Files that decide what the pipeline can do or check. With the ruleset
+# .github/rulesets/protect-main.json (rule "require_code_owner_review": true),
+# a change to these paths needs the approval of a code owner. Keep this list
+# short: the Terraform code itself is limited by the permissions of the Apply
+# role, not by a review.
+#
+# Owners are GitHub users (@my-user) or teams (@my-org/my-team). A team needs
+# write access to the repository.
+#
+# /.github/            @my-user @my-org/my-team
+# /bootstrap/          @my-user @my-org/my-team
+# /.tflint.hcl         @my-user @my-org/my-team
+# /.trivyignore.yaml   @my-user @my-org/my-team
+# /.terraform-version  @my-user @my-org/my-team

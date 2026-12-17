@@ -208,6 +208,23 @@ aws cloudformation deploy ... --parameter-overrides ... \
 
 Redeploy the bootstrap stack also to apply the new trust policy of the Plan role (pull requests and `main`). Until then, the plan job of `terraform-apply` cannot assume the role.
 
+## Deploy the stacks with a script
+
+`bootstrap/deploy.sh` deploys `plan-policy.yaml` then `bootstrap.yaml` from environment variables, with a dry-run mode that only shows the change set. Run it with your own AWS credentials, never from the pipeline:
+
+```bash
+PROJECT=my-app ENVIRONMENT=dev AWS_REGION=eu-west-1 \
+GITHUB_ORGANIZATION=my-org GITHUB_REPOSITORY=my-repo \
+TAGS="my-company:project=my-app my-company:env=dev" \
+bash bootstrap/deploy.sh --dry-run all
+```
+
+Run `bash bootstrap/deploy.sh --help` for the full list of variables.
+
+## Code owners
+
+`.github/CODEOWNERS` is a commented example: replace the fictional owners and uncomment the lines to require a review of the files that decide what the pipeline can do. It only takes effect once `require_code_owner_review` is `true` in the `protect-main` ruleset.
+
 ## Local git hook
 
 `.githooks/pre-commit` runs `terraform fmt` and `terraform validate` on commit. Enable it once per clone:
