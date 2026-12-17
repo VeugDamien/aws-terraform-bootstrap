@@ -1,6 +1,15 @@
 # Accepted findings of trivy (security scan of the terraform-checks workflow).
 # Each entry is limited to the files it applies to and explains why.
 misconfigurations:
+  - id: AWS-0057
+    paths:
+      - "bootstrap/boundary.yaml"
+    statement: >-
+      The boundary allows everything except the Deny statements on purpose: the
+      account is meant to be dedicated to the project and the boundary only caps
+      the roles created by Terraform. Their real rights are written in Terraform
+      with least privilege and checked by IAM Access Analyzer in the plan
+      workflow.
   - id: AWS-0132
     paths:
       - "bootstrap/bootstrap.yaml"

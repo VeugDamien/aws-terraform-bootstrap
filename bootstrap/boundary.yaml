@@ -1,0 +1,97 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Permissions boundary of the roles created by Terraform (for example the Lambda
+  execution role). Deployed as its own stack, BEFORE apply-policy.yaml. The Apply
+  role can only create roles that carry this boundary and cannot edit it.
+  The account is meant to be dedicated to the project, so the boundary allows everything
+  except what could let a workload escape: IAM, CI roles, state, audit trail.
+
+Parameters:
+  Project:
+    Type: String
+    Description: Same value as the Project parameter of bootstrap.yaml (name of the CI roles and the state bucket).
+    AllowedPattern: '^[a-z0-9]([a-z0-9-]{0,18}[a-z0-9])?$'
+
+  Environment:
+    Type: String
+    Description: Same value as the Environment parameter of bootstrap.yaml.
+    AllowedPattern: '^[a-z0-9]{2,10}$'
+
+  ResourcePrefix:
+    Type: String
+    Description: >-
+      Name prefix of the resources created by Terraform (for example my-app-dev).
+      Same value as in apply-policy.yaml and as the prefix of the Terraform names.
+    AllowedPattern: '^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$'
+
+Resources:
+  WorkloadBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      # This exact name is referenced by apply-policy.yaml.
+      ManagedPolicyName: !Sub "${ResourcePrefix}-workload-boundary-policy"
+      Description: Maximum permissions of the roles created by Terraform.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # A boundary only caps the rights: the role policy written in Terraform
+          # still has to grant them, with least privilege.
+          - Sid: AllowEverythingElse
+            Effect: Allow
+            Action: "*"
+            Resource: "*"
+
+          # No change of identities or permissions from a workload.
+          - Sid: DenyIamChanges
+            Effect: Deny
+            Action:
+              - iam:Create*
+              - iam:Put*
+              - iam:Update*
+              - iam:Delete*
+              - iam:Attach*
+              - iam:Detach*
+              - iam:Add*
+              - iam:Remove*
+              - iam:Set*
+              - iam:Tag*
+              - iam:Untag*
+              - iam:PassRole
+            Resource: "*"
+
+          # The CI roles cannot be assumed from a workload.
+          - Sid: DenyAssumeCiRoles
+            Effect: Deny
+            Action: sts:AssumeRole
+            Resource:
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${Project}-${Environment}-github-*"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ResourcePrefix}-github-*"
+
+          - Sid: DenyAccountAndOrganization
+            Effect: Deny
+            Action:
+              - organizations:*
+              - account:*
+            Resource: "*"
+
+          # Terraform state and audit trail are out of reach.
+          - Sid: DenyStateBucket
+            Effect: Deny
+            Action: "s3:*"
+            Resource:
+              - !Sub "arn:${AWS::Partition}:s3:::${Project}-${Environment}-tfstate-${AWS::AccountId}"
+              - !Sub "arn:${AWS::Partition}:s3:::${Project}-${Environment}-tfstate-${AWS::AccountId}/*"
+          - Sid: DenyAuditTampering
+            Effect: Deny
+            Action:
+              - cloudtrail:StopLogging
+              - cloudtrail:DeleteTrail
+              - cloudtrail:UpdateTrail
+              - cloudtrail:PutEventSelectors
+              - cloudtrail:PutInsightSelectors
+            Resource: "*"
+
+Outputs:
+  BoundaryPolicyArn:
+    Description: Permissions boundary to set on the roles created by Terraform.
+    Value: !Ref WorkloadBoundary
